@@ -1,0 +1,226 @@
+/name: Build game
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+env:
+  GODOT: "4.7-stable"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Godot
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/$GODOT
+          wget -q $base/Godot_v${GODOT}_linux.x86_64.zip $base/Godot_v${GODOT}_export_templates.tpz
+          unzip -q Godot_v${GODOT}_linux.x86_64.zip -d /tmp/godot
+          sudo mv /tmp/godot/Godot_v${GODOT}_linux.x86_64 /usr/local/bin/godot
+          dir=~/.local/share/godot/export_templates/${GODOT/-/.}
+          mkdir -p $dir
+          unzip -q Godot_v${GODOT}_export_templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates/* $dir/
+          rm Godot_v*
+
+      - name: Add touch controls and mobile settings
+        run: |
+          cat > scripts/touch.gd <<'EOF'
+          extends CanvasLayer
+
+          var pad: Control
+          var fingers := {}
+          var held := {}
+
+          func _ready() -> void:
+              if not DisplayServer.is_touchscreen_available():
+                  return
+              layer = 10
+              pad = Control.new()
+              pad.mouse_filter = Control.MOUSE_FILTER_IGNORE
+              pad.set_anchors_preset(Control.PRESET_FULL_RECT)
+              pad.draw.connect(_draw_pad)
+              add_child(pad)
+              Input.set_deferred("mouse_mode", Input.MOUSE_MODE_VISIBLE)
+
+          func _buttons() -> Array:
+              var s := get_viewport().get_visible_rect().size
+              return [
+                  [KEY_W, "UP", Vector2(200, s.y - 270)],
+                  [KEY_S, "DOWN", Vector2(200, s.y - 90)],
+                  [KEY_A, "LEFT", Vector2(90, s.y - 180)],
+                  [KEY_D, "RIGHT", Vector2(310, s.y - 180)],
+                  [KEY_SPACE, "JUMP", Vector2(s.x - 100, s.y - 100)],
+                  [KEY_SHIFT, "RUN", Vector2(s.x - 240, s.y - 100)],
+                  [KEY_E, "CAR", Vector2(s.x - 100, s.y - 240)],
+                  [KEY_F, "HIT", Vector2(s.x - 240, s.y - 240)],
+              ]
+
+          func _key_at(p: Vector2) -> int:
+              for b in _buttons():
+                  if p.distance_to(b[2]) < 70.0:
+                      return b[0]
+              return 0
+
+          func _input(event: InputEvent) -> void:
+              if pad == null:
+                  return
+              if event is InputEventScreenTouch:
+                  if event.pressed:
+                      fingers[event.index] = _key_at(event.position)
+                  else:
+                      fingers.erase(event.index)
+                  _sync()
+              elif event is InputEventScreenDrag and fingers.has(event.index):
+                  if fingers[event.index] == 0:
+                      var cam := get_viewport().get_camera_3d()
+                      if cam and "yaw" in cam:
+                          cam.yaw -= event.relative.x * 0.006
+                  else:
+                      var k := _key_at(event.position)
+                      if k != 0:
+                          fingers[event.index] = k
+                          _sync()
+
+          func _sync() -> void:
+              var now := {}
+              for k in fingers.values():
+                  if k != 0:
+                      now[k] = true
+              for k in now:
+                  if not held.has(k):
+                      _send(k, true)
+              for k in held:
+                  if not now.has(k):
+                      _send(k, false)
+              held = now
+              pad.queue_redraw()
+
+          func _send(k: int, down: bool) -> void:
+              var e := InputEventKey.new()
+              e.keycode = k
+              e.physical_keycode = k
+              e.pressed = down
+              Input.parse_input_event(e)
+
+          func _draw_pad() -> void:
+              var font := ThemeDB.fallback_font
+              for b in _buttons():
+                  var a := 0.55 if held.has(b[0]) else 0.3
+                  pad.draw_circle(b[2], 60.0, Color(0, 0, 0, a))
+                  pad.draw_string(font, b[2] + Vector2(-60, 8), b[1], HORIZONTAL_ALIGNMENT_CENTER, 120, 22)
+          EOF
+
+          cat >> project.godot <<'EOF'
+
+          [autoload]
+
+          Touch="*res://scripts/touch.gd"
+
+          [display]
+
+          window/stretch/mode="canvas_items"
+          window/stretch/aspect="expand"
+          window/handheld/orientation=4
+
+          [input_devices]
+
+          pointing/emulate_mouse_from_touch=false
+
+          [rendering]
+
+          renderer/rendering_method="gl_compatibility"
+          renderer/rendering_method.mobile="gl_compatibility"
+          textures/vram_compression/import_etc2_astc=true
+          EOF
+
+          cat > export_presets.cfg <<'EOF'
+          [preset.0]
+
+          name="Android"
+          platform="Android"
+          runnable=true
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter="screenshots/*"
+          export_path="build/android/game.apk"
+
+          [preset.0.options]
+
+          architectures/armeabi-v7a=true
+          architectures/arm64-v8a=true
+          package/unique_name="com.vishvnath.opencity"
+          package/name="OpenCity"
+
+          [preset.1]
+
+          name="Web"
+          platform="Web"
+          runnable=true
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter="screenshots/*"
+          export_path="build/web/index.html"
+
+          [preset.1.options]
+
+          variant/thread_support=false
+          vram_texture_compression/for_mobile=true
+          EOF
+
+      - name: Configure Android signing
+        run: |
+          keytool -genkeypair -keystore $HOME/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug"
+          mkdir -p ~/.config/godot
+          v=${GODOT%-*}
+          cat > ~/.config/godot/editor_settings-${v}.tres <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          EOF
+
+      - name: Export
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          mkdir -p build/android build/web
+          godot --headless --import
+          godot --headless --export-debug Android build/android/game.apk
+          godot --headless --export-release Web build/web/index.html
+          test -f build/android/game.apk && test -f build/web/index.html
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: build/android/game.apk
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  web:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+        
