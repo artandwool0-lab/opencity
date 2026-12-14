@@ -39,13 +39,18 @@ jobs:
         run: |
           cat > scripts/touch.gd <<'EOF'
           extends CanvasLayer
-
+          
           var pad: Control
+          var game: Node
           var fingers := {}
           var held := {}
-
+          var stick := Vector2.ZERO
+          var mode := 0 # 0 on foot, 1 car, 2 helicopter
+          
           func _ready() -> void:
               if not DisplayServer.is_touchscreen_available():
+                  set_process(false)
+                  set_process_input(false)
                   return
               layer = 10
               pad = Control.new()
@@ -53,52 +58,110 @@ jobs:
               pad.set_anchors_preset(Control.PRESET_FULL_RECT)
               pad.draw.connect(_draw_pad)
               add_child(pad)
-              Input.set_deferred("mouse_mode", Input.MOUSE_MODE_VISIBLE)
-
-          func _buttons() -> Array:
+          
+          func _setup() -> void:
+              game = get_tree().get_first_node_in_group("game")
+              if game == null:
+                  return
+              Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+              var scene := get_tree().current_scene
+              for label in scene.find_children("*", "Label", true, false):
+                  if "WASD" in label.text or label.name == "Prompt":
+                      label.hide()
+              var sun := scene.get_node_or_null("Sun") as DirectionalLight3D
+              if sun:
+                  sun.directional_shadow_max_distance = 90.0
+                  sun.shadow_bias = 0.1
+                  sun.shadow_normal_bias = 2.0
+          
+          func _stick_home() -> Vector2:
+              return Vector2(230, get_viewport().get_visible_rect().size.y - 230)
+          
+          # id: [label, position, radius]
+          func _buttons() -> Dictionary:
               var s := get_viewport().get_visible_rect().size
-              return [
-                  [KEY_W, "UP", Vector2(200, s.y - 270)],
-                  [KEY_S, "DOWN", Vector2(200, s.y - 90)],
-                  [KEY_A, "LEFT", Vector2(90, s.y - 180)],
-                  [KEY_D, "RIGHT", Vector2(310, s.y - 180)],
-                  [KEY_SPACE, "JUMP", Vector2(s.x - 100, s.y - 100)],
-                  [KEY_SHIFT, "RUN", Vector2(s.x - 240, s.y - 100)],
-                  [KEY_E, "CAR", Vector2(s.x - 100, s.y - 240)],
-                  [KEY_F, "HIT", Vector2(s.x - 240, s.y - 240)],
-              ]
-
-          func _key_at(p: Vector2) -> int:
-              for b in _buttons():
-                  if p.distance_to(b[2]) < 70.0:
-                      return b[0]
-              return 0
-
+              if mode == 0:
+                  var b := {
+                      "jump": ["JUMP", Vector2(s.x - 110, s.y - 120), 75.0],
+                      "run": ["RUN", Vector2(s.x - 290, s.y - 120), 75.0],
+                      "hit": ["HIT", Vector2(s.x - 290, s.y - 290), 65.0],
+                  }
+                  if game.nearest_vehicle() != null:
+                      b["car"] = ["CAR", Vector2(s.x - 110, s.y - 290), 65.0]
+                  return b
+              return {
+                  "gas": ["UP" if mode == 2 else "GAS", Vector2(s.x - 130, s.y - 250), 95.0],
+                  "brake": ["DOWN" if mode == 2 else "BRAKE", Vector2(s.x - 330, s.y - 130), 95.0],
+                  "exit": ["EXIT", Vector2(s.x - 80, 80), 48.0],
+              }
+          
           func _input(event: InputEvent) -> void:
-              if pad == null:
+              if game == null:
                   return
               if event is InputEventScreenTouch:
-                  if event.pressed:
-                      fingers[event.index] = _key_at(event.position)
-                  else:
+                  if not event.pressed:
+                      if fingers.get(event.index) == "stick":
+                          stick = Vector2.ZERO
                       fingers.erase(event.index)
-                  _sync()
-              elif event is InputEventScreenDrag and fingers.has(event.index):
-                  if fingers[event.index] == 0:
+                      return
+                  var role := "look"
+                  for id in _buttons():
+                      var b: Array = _buttons()[id]
+                      if event.position.distance_to(b[1]) < b[2] + 15.0:
+                          role = id
+                  if role == "look" and event.position.distance_to(_stick_home()) < 230.0:
+                      role = "stick"
+                      _move_stick(event.position)
+                  fingers[event.index] = role
+              elif event is InputEventScreenDrag:
+                  var role: String = fingers.get(event.index, "")
+                  if role == "stick":
+                      _move_stick(event.position)
+                  elif role == "look":
                       var cam := get_viewport().get_camera_3d()
                       if cam and "yaw" in cam:
                           cam.yaw -= event.relative.x * 0.006
-                  else:
-                      var k := _key_at(event.position)
-                      if k != 0:
-                          fingers[event.index] = k
-                          _sync()
-
-          func _sync() -> void:
+          
+          func _move_stick(p: Vector2) -> void:
+              stick = ((p - _stick_home()) / 120.0).limit_length(1.0)
+          
+          func _process(_delta: float) -> void:
+              if game == null:
+                  _setup()
+                  return
+              var now_mode := 0
+              if game.driving != null:
+                  now_mode = 1 if game.driving is VehicleBody3D else 2
+              if now_mode != mode:
+                  mode = now_mode
+                  for i in fingers:
+                      if fingers[i] != "stick":
+                          fingers[i] = "none"
+          
               var now := {}
-              for k in fingers.values():
-                  if k != 0:
-                      now[k] = true
+              if stick.x > 0.3:
+                  now[KEY_D] = true
+              if stick.x < -0.3:
+                  now[KEY_A] = true
+              if mode != 1:
+                  if stick.y < -0.3:
+                      now[KEY_W] = true
+                  if stick.y > 0.3:
+                      now[KEY_S] = true
+              for role in fingers.values():
+                  match role:
+                      "jump": now[KEY_SPACE] = true
+                      "run": now[KEY_SHIFT] = true
+                      "hit": now[KEY_F] = true
+                      "car", "exit": now[KEY_E] = true
+                      "gas": now[KEY_SPACE if mode == 2 else KEY_W] = true
+                      "brake":
+                          if mode == 2:
+                              now[KEY_SHIFT] = true
+                          else:
+                              var car: RigidBody3D = game.driving
+                              var forward := car.linear_velocity.dot(-car.global_transform.basis.z)
+                              now[KEY_SPACE if forward > 1.0 else KEY_S] = true
               for k in now:
                   if not held.has(k):
                       _send(k, true)
@@ -107,20 +170,27 @@ jobs:
                       _send(k, false)
               held = now
               pad.queue_redraw()
-
+          
           func _send(k: int, down: bool) -> void:
               var e := InputEventKey.new()
               e.keycode = k
               e.physical_keycode = k
               e.pressed = down
               Input.parse_input_event(e)
-
+          
           func _draw_pad() -> void:
+              if game == null:
+                  return
               var font := ThemeDB.fallback_font
-              for b in _buttons():
-                  var a := 0.55 if held.has(b[0]) else 0.3
-                  pad.draw_circle(b[2], 60.0, Color(0, 0, 0, a))
-                  pad.draw_string(font, b[2] + Vector2(-60, 8), b[1], HORIZONTAL_ALIGNMENT_CENTER, 120, 22)
+              var home := _stick_home()
+              pad.draw_circle(home, 140.0, Color(0, 0, 0, 0.25))
+              pad.draw_circle(home + stick * 90.0, 60.0, Color(1, 1, 1, 0.45))
+              var buttons := _buttons()
+              for id in buttons:
+                  var b: Array = buttons[id]
+                  var a := 0.6 if id in fingers.values() else 0.35
+                  pad.draw_circle(b[1], b[2], Color(0, 0, 0, a))
+                  pad.draw_string(font, b[1] + Vector2(-90, 9), b[0], HORIZONTAL_ALIGNMENT_CENTER, 180, 24)
           EOF
 
           cat >> project.godot <<'EOF'
@@ -144,6 +214,7 @@ jobs:
           renderer/rendering_method="gl_compatibility"
           renderer/rendering_method.mobile="gl_compatibility"
           textures/vram_compression/import_etc2_astc=true
+          lights_and_shadows/directional_shadow/size.mobile=4096
           EOF
 
           cat > export_presets.cfg <<'EOF'
